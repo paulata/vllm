@@ -6688,6 +6688,16 @@ class GPUModelRunner(
         from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
         from vllm.v1.worker.workspace import reset_workspace_manager
 
+        # Flush any captured EPLB expert-load trace while the EP process group
+        # and device tensors are still alive. This runs before
+        # destroy_model_parallel(), and worker.shutdown() is invoked from a
+        # `finally`, so it also covers the SIGTERM path.
+        if self.eplb_state is not None:
+            try:
+                self.eplb_state.dump_trace()
+            except Exception:
+                logger.exception("Failed to dump EPLB expert-load trace")
+
         # Calls torch.accelerator.synchronize()
         self._cleanup_profiling_kv_cache()
         if current_platform.is_rocm():

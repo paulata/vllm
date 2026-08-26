@@ -26,6 +26,8 @@ MoE layer. If we have 32 EP ranks, then each GPU will hold 288 / 32 = 9 local
 physical experts.
 """
 
+import json
+import os
 import threading
 import time
 from collections.abc import Sequence
@@ -301,6 +303,25 @@ class EplbState:
             self.cuda_device_index = self.device.index
             if self.cuda_device_index is None and torch.cuda.is_available():
                 self.cuda_device_index = torch.accelerator.current_device_index()
+
+        # --- expert-load trace capture (eplb_config.trace_dump) ---
+        self.trace_dump_path: str | None = parallel_config.eplb_config.trace_dump
+        """Destination JSON path for the per-pass expert-load trace, or None."""
+        self.trace_buf: list[torch.Tensor] = []
+        """
+        Captured passes, each (num_moe_layers, num_logical_experts) int32 kept
+        **on device**. Cloning on-device avoids a synchronous device->host copy
+        on the critical path, which would perturb the batch composition being
+        measured. Drained to host in one batch at dump time.
+        """
+        self.trace_dumped: bool = False
+        """Guard so the dump is idempotent."""
+        self.trace_rearrangement_count: int = 0
+        """
+        Rearrangements that fired while tracing. Must be 0 for a valid trace: a
+        rearrangement remaps placement mid-capture while leaving the step
+        sequence contiguous, so no shape or contiguity check detects it.
+        """
 
     @staticmethod
     def build_initial_global_physical_to_logical_map(
@@ -622,6 +643,9 @@ class EplbState:
         # Update the expert load sliding window
         if not is_dummy:
             should_record = self._should_record_current_step(log_stats=log_stats)
+            # Capture BEFORE the per-model loop zeroes `expert_load_pass`.
+            if should_record and self.trace_dump_path is not None:
+                self._capture_trace_pass()
             for eplb_model_state in self.model_states.values():
                 if should_record:
                     eplb_model_state.expert_load_window[
@@ -665,9 +689,144 @@ class EplbState:
                 self._update_layer_should_record(log_stats=log_stats)
                 return
             self.expert_rearrangement_step = 0
+            if self.trace_dump_path is not None:
+                self.trace_rearrangement_count += 1
             self.rearrange()
 
         self._update_layer_should_record(log_stats=log_stats)
+
+    def _capture_trace_pass(self) -> None:
+        """
+        Append this forward pass's global logical expert load to the trace.
+
+        Three properties matter, each a silent-corruption trap if dropped:
+
+        1. **All-reduce.** ``expert_load_pass`` counts only the tokens routed on
+           *this* EP rank; vLLM all-reduces it solely inside :meth:`rearrange`.
+           A rank-0-only capture would record ~1/num_ranks of the tokens -- and
+           each rank's own total stays a clean multiple of the
+           activations-per-token, so a divisibility check still passes.
+        2. **Physical -> logical folding** via ``scatter_add_``, sliced to
+           ``num_valid_physical_experts`` exactly as :meth:`rearrange` does. With
+           ``num_redundant_experts=0`` and no rearrangement the map is the
+           identity and the fold is a no-op, but it is implemented so enabling
+           redundancy cannot silently produce a trace in the wrong index space.
+        3. **Main model only.** ``model_states`` also holds drafter models under
+           speculative decoding; including them would interleave entries with a
+           different layer count into one trace.
+
+        Cloned on-device (int32, a few KB) and drained to host in one batch at
+        dump time -- a blocking per-step ``.cpu()`` would serialise against the
+        forward pass and change the batch composition being measured.
+        """
+        # Main model is the first inserted state; drafters follow.
+        eplb_model_state = next(iter(self.model_states.values()))
+        model = eplb_model_state.model
+
+        # `num_valid_physical_experts` is 0 until `add_model` runs; capturing
+        # before then would silently append empty slices.
+        assert self.num_valid_physical_experts > 0, (
+            "EPLB trace capture ran before the model was registered"
+        )
+        n_valid = self.num_valid_physical_experts
+
+        # (num_moe_layers, n_valid), global across EP ranks.
+        load_pass = eplb_model_state.expert_load_pass[:, :n_valid].clone()
+        all_reduce(load_pass, group=get_ep_group().device_group)
+
+        logical_load = torch.zeros(
+            model.num_moe_layers,
+            model.num_logical_experts,
+            dtype=load_pass.dtype,
+            device=load_pass.device,
+        )
+        logical_load.scatter_add_(
+            dim=-1,
+            index=eplb_model_state.physical_to_logical_map[:, :n_valid].long(),
+            src=load_pass,
+        )
+        self.trace_buf.append(logical_load)
+
+    def dump_trace(self) -> None:
+        """
+        Write the captured trace to ``eplb_config.trace_dump``.
+
+        Idempotent; a no-op unless tracing is enabled. EP rank 0 writes -- with
+        DP>1 there are multiple interpreters all holding the same all-reduced
+        data, so unguarded writes would race on one path.
+        """
+        if self.trace_dump_path is None or self.trace_dumped:
+            return
+        self.trace_dumped = True
+
+        if get_ep_group().device_group.rank() != 0:
+            self.trace_buf.clear()
+            return
+
+        if not self.trace_buf:
+            logger.warning(
+                "EPLB trace dump requested but no passes were captured; not writing %s",
+                self.trace_dump_path,
+            )
+            return
+
+        # One batched device->host transfer for the whole trace, at shutdown.
+        # Declared as an intentional sync: CI flags unguarded GPU<->CPU syncs.
+        # This never runs on the forward path, which is what keeps the capture
+        # free of observer effect.
+        with gpu_sync_allowed():
+            history = torch.stack(self.trace_buf).cpu().tolist()
+        self.trace_buf.clear()
+
+        if self.trace_rearrangement_count > 0:
+            logger.error(
+                "EPLB trace INVALID: %d rearrangement(s) fired during capture. "
+                "Expert placement was remapped mid-trace, so entries after the "
+                "first are not comparable to earlier ones. Raise "
+                "eplb_config.step_interval above the run's total forward-pass "
+                "count and re-capture.",
+                self.trace_rearrangement_count,
+            )
+
+        payload = {
+            "load_history": [
+                {"step": i, "logical_expert_load": entry}
+                for i, entry in enumerate(history)
+            ]
+        }
+        directory = os.path.dirname(self.trace_dump_path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(self.trace_dump_path, "w") as f:
+            json.dump(payload, f)
+
+        # Sidecar, not extra keys: the evaluator format is
+        # `{"load_history": [...]}` exactly, so trust-establishing provenance
+        # goes beside the artifact rather than inside it.
+        sidecar = {
+            "num_passes": len(history),
+            "num_moe_layers": len(history[0]) if history else 0,
+            "num_logical_experts": len(history[0][0]) if history else 0,
+            "rearrangements_during_capture": self.trace_rearrangement_count,
+            "trace_valid": self.trace_rearrangement_count == 0,
+            "expert_rearrangement_step_at_exit": self.expert_rearrangement_step,
+            "expert_rearrangement_step_interval": (
+                self.expert_rearrangement_step_interval
+            ),
+            "expert_load_window_size": self.expert_load_window_size,
+            "ep_world_size": get_ep_group().device_group.size(),
+            "vllm_base": "v0.28.0",
+        }
+        with open(self.trace_dump_path + ".meta.json", "w") as f:
+            json.dump(sidecar, f, indent=2)
+
+        logger.info(
+            "EPLB trace: wrote %d passes to %s (rearrangement step %d/%d)",
+            len(history),
+            self.trace_dump_path,
+            self.expert_rearrangement_step,
+            self.expert_rearrangement_step_interval,
+        )
 
     def _should_record_current_step(self, log_stats: bool = False) -> bool:
         """Return whether expert-load recording should be enabled this step.
