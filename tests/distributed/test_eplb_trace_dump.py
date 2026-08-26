@@ -140,24 +140,51 @@ def test_capture_shape_and_activation_invariant():
     assert total % PER_TOKEN == 0
 
 
-def test_load_is_summed_across_ep_ranks():
-    """expert_load_pass is per-rank; the trace must be the global load.
+def test_load_is_not_double_counted_across_ep_ranks():
+    """expert_load_pass is ALREADY global, so the capture must not all-reduce.
 
-    Without the all-reduce a rank-0-only capture undercounts by 1/num_ranks --
-    and each rank's own total is still a clean multiple of 156, so a
-    divisibility check would not catch it.
+    It is sized to num_physical_experts and the router records every physical
+    expert on every rank (see EplbModelState's docstring). All-reducing would
+    multiply every count by the rank count -- and the result still passes a
+    divisibility check, so the only way to see it is to compare the trace's
+    token total against what the benchmark reports. On a real 2-rank run that
+    was 623786 trace tokens vs 321964 reported: 1.94x.
     """
-    local = _load(tokens=5, seed=2)
-    peer = _load(tokens=7, seed=3)
+    lp = _load(tokens=9, seed=2)
+    st = _state({"main": _model_state(lp.clone(), _identity_map())}, NUM_EXPERTS)
 
-    st = _state({"main": _model_state(local.clone(), _identity_map())}, NUM_EXPERTS)
-    _run_capture(st, world_size=2, peer_contribution=peer)
+    # peer_contribution would be added by an all_reduce; assert none happens by
+    # making it huge -- if the capture reduces, the total explodes.
+    _run_capture(st, world_size=2, peer_contribution=torch.full_like(lp, 1000))
 
-    captured = int(st.trace_buf[0].sum())
-    assert captured == 12 * PER_TOKEN, "expected 5+7 tokens after all-reduce"
-    # the trap: the un-reduced total is ALSO divisible by 156
-    assert int(local.sum()) % PER_TOKEN == 0
-    assert captured != int(local.sum())
+    total = int(st.trace_buf[0].sum())
+    assert total == 9 * PER_TOKEN, (
+        f"expected {9 * PER_TOKEN} (this rank's already-global counts), got {total}"
+    )
+    assert total == int(lp.sum())
+
+
+def test_all_reduce_is_not_called_during_capture():
+    """Pin the absence of the collective directly."""
+    lp = _load(tokens=3, seed=22)
+    st = _state({"main": _model_state(lp, _identity_map())}, NUM_EXPERTS)
+
+    calls = []
+
+    def spy(tensor, group=None):
+        calls.append(tensor)
+        return tensor
+
+    with (
+        patch(
+            "vllm.distributed.eplb.eplb_state.get_ep_group",
+            return_value=SimpleNamespace(device_group=_FakeGroup(2, 0)),
+        ),
+        patch("vllm.distributed.eplb.eplb_state.all_reduce", spy),
+    ):
+        st._capture_trace_pass()
+
+    assert calls == [], "capture must not all-reduce; the load is already global"
 
 
 def test_fold_is_sliced_to_valid_physical_experts():

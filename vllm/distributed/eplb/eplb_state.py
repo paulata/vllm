@@ -711,11 +711,12 @@ class EplbState:
 
         Three properties matter, each a silent-corruption trap if dropped:
 
-        1. **All-reduce.** ``expert_load_pass`` counts only the tokens routed on
-           *this* EP rank; vLLM all-reduces it solely inside :meth:`rearrange`.
-           A rank-0-only capture would record ~1/num_ranks of the tokens -- and
-           each rank's own total stays a clean multiple of the
-           activations-per-token, so a divisibility check still passes.
+        1. **No all-reduce.** ``expert_load_pass`` is already global: it is sized
+           to ``num_physical_experts`` and the router records every physical
+           expert on every rank. All-reducing multiplies each count by the rank
+           count, and the result still passes a divisibility check -- it is only
+           visible by comparing the trace's token total against what the
+           benchmark reports.
         2. **Physical -> logical folding** via ``scatter_add_``, sliced to
            ``num_valid_physical_experts`` exactly as :meth:`rearrange` does. With
            ``num_redundant_experts=0`` and no rearrangement the map is the
@@ -740,9 +741,21 @@ class EplbState:
         )
         n_valid = self.num_valid_physical_experts
 
-        # (num_moe_layers, n_valid), global across EP ranks.
+        # NO all-reduce. `expert_load_pass` is sized to `num_physical_experts`
+        # (global, not local) and the router records every physical expert on
+        # every rank -- see the EplbModelState docstring: "records load for all
+        # physical experts rather than just local experts ... will be multiplied
+        # by dp_size when using naive all-to-all due to each DP rank
+        # contributing the same token set".
+        #
+        # So each rank already holds the global per-expert counts, and
+        # all-reducing multiplies every count by the rank count: measured 623786
+        # trace tokens against 321964 reported by the benchmark (1.94x, 2 ranks).
+        #
+        # `rearrange()` does all-reduce its window, but only as *relative* policy
+        # input where a uniform scale factor is harmless. A trace must carry true
+        # token counts so that `sum == activations_per_token * tokens` holds.
         load_pass = eplb_model_state.expert_load_pass[:, :n_valid].clone()
-        all_reduce(load_pass, group=get_ep_group().device_group)
 
         logical_load = torch.zeros(
             model.num_moe_layers,
