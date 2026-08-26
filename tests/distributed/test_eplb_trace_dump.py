@@ -59,6 +59,9 @@ def _state(model_states, num_valid, trace_dump=None, world_size=1, rank=0):
     st.trace_buf = []
     st.trace_dumped = False
     st.trace_rearrangement_count = 0
+    # Default high so tests opt in to incremental spilling explicitly.
+    st.trace_flush_every = 10**9
+    st.trace_flushed_passes = 0
     st.expert_rearrangement_step = 7
     st.expert_rearrangement_step_interval = 20000
     st.expert_load_window_size = 20000
@@ -257,6 +260,58 @@ def test_dump_writes_exact_evaluator_format(tmp_path):
     assert meta["num_passes"] == 3
     assert meta["rearrangements_during_capture"] == 0
     assert meta["trace_valid"] is True
+
+
+def test_trace_survives_a_skipped_dump(tmp_path):
+    """The capture must survive teardown paths that never call dump_trace().
+
+    When the parent process dies first, workers exit via the death-pipe monitor
+    and `worker.shutdown()` -- hence `dump_trace()` -- never runs. Observed on a
+    real run: 800/800 requests served, 252k tokens generated, and zero trace
+    written. Incremental spilling bounds that loss to the last partial chunk.
+    """
+    out = tmp_path / "spilled.json"
+    st = _state(
+        {"main": _model_state(_load(2, seed=20), _identity_map())},
+        NUM_EXPERTS,
+        trace_dump=str(out),
+    )
+    st.trace_flush_every = 2  # spill every 2 passes
+    for _ in range(5):
+        _run_capture(st)
+
+    spill = tmp_path / "spilled.json.partial.jsonl"
+    assert spill.exists(), "nothing was spilled during capture"
+    assert len(spill.read_text().strip().split("\n")) == 4, "expected 2 chunks of 2"
+    assert len(st.trace_buf) == 1, "the 5th pass is still buffered"
+
+    # A later dump must assemble spill + buffer, in order, with no gaps.
+    _dump(st, out)
+    hist = json.loads(out.read_text())["load_history"]
+    assert len(hist) == 5
+    assert [e["step"] for e in hist] == [0, 1, 2, 3, 4]
+
+
+def test_truncated_spill_line_is_discarded(tmp_path):
+    """A partial final line costs one pass, not the whole trace."""
+    out = tmp_path / "trunc.json"
+    st = _state(
+        {"main": _model_state(_load(2, seed=21), _identity_map())},
+        NUM_EXPERTS,
+        trace_dump=str(out),
+    )
+    st.trace_flush_every = 1
+    for _ in range(3):
+        _run_capture(st)
+
+    spill = tmp_path / "trunc.json.partial.jsonl"
+    with open(spill, "a") as f:
+        f.write("[[1, 2, 3")  # truncated write, as a SIGKILL would leave
+    _dump(st, out)
+
+    hist = json.loads(out.read_text())["load_history"]
+    assert len(hist) == 3, "the truncated line must be dropped, the rest kept"
+    assert all(len(e["logical_expert_load"]) == NUM_LAYERS for e in hist)
 
 
 def test_dump_is_rank0_only_and_idempotent(tmp_path):

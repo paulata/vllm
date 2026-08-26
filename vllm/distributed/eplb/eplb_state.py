@@ -316,6 +316,16 @@ class EplbState:
         """
         self.trace_dumped: bool = False
         """Guard so the dump is idempotent."""
+        self.trace_flush_every: int = 500
+        """
+        Spill the buffer to a JSONL sidecar every N captured passes. Relying on
+        `dump_trace()` at shutdown alone loses the entire capture when the parent
+        process dies first: workers then exit via the death-pipe monitor
+        ("Parent process exited, terminating worker queues") and
+        `worker.shutdown()` -- hence `dump_trace()` -- never runs.
+        """
+        self.trace_flushed_passes: int = 0
+        """Passes already written to the JSONL spill."""
         self.trace_rearrangement_count: int = 0
         """
         Rearrangements that fired while tracing. Must be 0 for a valid trace: a
@@ -747,6 +757,54 @@ class EplbState:
         )
         self.trace_buf.append(logical_load)
 
+        if len(self.trace_buf) >= self.trace_flush_every:
+            self._flush_trace_chunk()
+
+    def _flush_trace_chunk(self) -> None:
+        """Append buffered passes to a JSONL spill file and clear the buffer.
+
+        One JSON array per line, so a truncated trailing line costs a single
+        pass rather than the whole trace. EP rank 0 only: every rank holds the
+        same all-reduced data.
+        """
+        if not self.trace_buf:
+            return
+        if get_ep_group().device_group.rank() != 0:
+            self.trace_buf.clear()
+            return
+
+        # Batched device->host transfer; an intentional sync, so declared.
+        with gpu_sync_allowed():
+            rows = torch.stack(self.trace_buf).cpu().tolist()
+        self.trace_buf.clear()
+
+        path = self.trace_dump_path + ".partial.jsonl"
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(path, "a") as f:
+            for row in rows:
+                f.write(json.dumps(row))
+                f.write("\n")
+        self.trace_flushed_passes += len(rows)
+
+    def _read_trace_chunks(self) -> list:
+        """Read back the JSONL spill, discarding a truncated trailing line."""
+        path = self.trace_dump_path + ".partial.jsonl"
+        if not os.path.exists(path):
+            return []
+        history = []
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    history.append(json.loads(line))
+                except json.JSONDecodeError:
+                    logger.warning("EPLB trace: discarding a truncated chunk line")
+        return history
+
     def dump_trace(self) -> None:
         """
         Write the captured trace to ``eplb_config.trace_dump``.
@@ -763,20 +821,19 @@ class EplbState:
             self.trace_buf.clear()
             return
 
-        if not self.trace_buf:
+        # Spill whatever is still buffered, then assemble from the JSONL
+        # chunks. Reading the spill back (rather than using `trace_buf` alone)
+        # is what makes the result correct when earlier chunks were written by a
+        # process that has since exited.
+        self._flush_trace_chunk()
+        history = self._read_trace_chunks()
+
+        if not history:
             logger.warning(
                 "EPLB trace dump requested but no passes were captured; not writing %s",
                 self.trace_dump_path,
             )
             return
-
-        # One batched device->host transfer for the whole trace, at shutdown.
-        # Declared as an intentional sync: CI flags unguarded GPU<->CPU syncs.
-        # This never runs on the forward path, which is what keeps the capture
-        # free of observer effect.
-        with gpu_sync_allowed():
-            history = torch.stack(self.trace_buf).cpu().tolist()
-        self.trace_buf.clear()
 
         if self.trace_rearrangement_count > 0:
             logger.error(
