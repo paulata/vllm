@@ -86,6 +86,24 @@ class EPLBConfig:
     Whether to use non-blocking EPLB.
     """
 
+    trace_dump: str | None = None
+    """
+    Path to write a per-forward-pass expert-load trace as JSON.
+
+    When set, every recorded forward pass appends one entry of shape
+    (num_moe_layers, num_logical_experts) to a trace written at shutdown in
+    the format `{"load_history": [{"step": int, "logical_expert_load": [[...]]}]}`.
+
+    Load is all-reduced across EP ranks (so each entry is the global load) and
+    folded from physical to logical experts. Written by EP rank 0 only.
+
+    For a gap-free trace, `window_size >= step_interval` must hold, otherwise
+    recording is gated to the last `window_size` steps before each
+    rearrangement. Additionally `step_interval` must exceed the run's total
+    forward-pass count, or a rearrangement mid-capture silently remaps
+    placement partway through the trace.
+    """
+
     policy: EPLBPolicyOption = "default"
     """The policy type for expert parallel load balancing (EPLB)."""
 
@@ -112,6 +130,14 @@ class EPLBConfig:
             )
         if self.log_balancedness and self.log_balancedness_interval <= 0:
             raise ValueError("log_balancedness_interval must be greater than 0.")
+        if self.trace_dump is not None and self.window_size < self.step_interval:
+            raise ValueError(
+                "eplb_config.trace_dump requires window_size >= step_interval "
+                f"(got window_size={self.window_size}, "
+                f"step_interval={self.step_interval}). Otherwise recording is "
+                "gated to the last window_size steps before each rearrangement "
+                "and the trace would have holes."
+            )
         return self
 
 
