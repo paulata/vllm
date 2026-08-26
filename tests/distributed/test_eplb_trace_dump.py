@@ -59,9 +59,11 @@ def _state(model_states, num_valid, trace_dump=None, world_size=1, rank=0):
     st.trace_buf = []
     st.trace_dumped = False
     st.trace_rearrangement_count = 0
-    # Default high so tests opt in to incremental spilling explicitly.
+    # Default high so tests opt in to incremental spilling explicitly; the
+    # production default is 1 (flush every pass).
     st.trace_flush_every = 10**9
     st.trace_flushed_passes = 0
+    st._trace_spill_fh = None
     st.expert_rearrangement_step = 7
     st.expert_rearrangement_step_interval = 20000
     st.expert_load_window_size = 20000
@@ -317,6 +319,25 @@ def test_trace_survives_a_skipped_dump(tmp_path):
     hist = json.loads(out.read_text())["load_history"]
     assert len(hist) == 5
     assert [e["step"] for e in hist] == [0, 1, 2, 3, 4]
+
+
+def test_flush_every_defaults_to_one_pass():
+    """The production default must be 1: any N > 1 loses up to N-1 tail passes.
+
+    With N=500 a real run spilled exactly 9000 = 18x500 passes and came out
+    13.7% short of the benchmark's reported tokens, because dump_trace() -- which
+    would have flushed the remainder -- never ran.
+
+    Read the default off the source rather than constructing a ParallelConfig,
+    which requires a CUDA platform.
+    """
+    import inspect
+
+    src = inspect.getsource(EplbState.__init__)
+    assert 'os.environ.get("VLLM_EPLB_TRACE_FLUSH_EVERY", "1")' in src, (
+        "flush_every default is no longer 1; a larger value silently drops the "
+        "tail passes when dump_trace() is skipped"
+    )
 
 
 def test_truncated_spill_line_is_discarded(tmp_path):

@@ -32,6 +32,7 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TextIO
 
 import torch
 from torch.distributed import ProcessGroup, all_reduce
@@ -316,16 +317,29 @@ class EplbState:
         """
         self.trace_dumped: bool = False
         """Guard so the dump is idempotent."""
-        self.trace_flush_every: int = 500
+        self.trace_flush_every: int = int(
+            os.environ.get("VLLM_EPLB_TRACE_FLUSH_EVERY", "1")
+        )
         """
-        Spill the buffer to a JSONL sidecar every N captured passes. Relying on
-        `dump_trace()` at shutdown alone loses the entire capture when the parent
-        process dies first: workers then exit via the death-pipe monitor
-        ("Parent process exited, terminating worker queues") and
-        `worker.shutdown()` -- hence `dump_trace()` -- never runs.
+        Spill the buffer to a JSONL sidecar every N captured passes.
+
+        Defaults to **1** (flush every pass) because shutdown is not a reliable
+        flush point: when the parent process dies first, workers exit via the
+        death-pipe monitor ("Parent process exited, terminating worker queues")
+        and `worker.shutdown()` -- hence `dump_trace()` -- never runs. Any N > 1
+        loses up to N-1 passes at the tail; observed with N=500 on a real run,
+        the trace held exactly 9000 = 18x500 passes and was short by 13.7% of the
+        benchmark's reported tokens.
+
+        Appending one short line per pass to a local file is cheap relative to a
+        forward pass, and it happens after the load has already been recorded, so
+        it does not perturb the batch being measured. Raise it via
+        `VLLM_EPLB_TRACE_FLUSH_EVERY` only if the write shows up in a profile.
         """
         self.trace_flushed_passes: int = 0
         """Passes already written to the JSONL spill."""
+        self._trace_spill_fh: TextIO | None = None
+        """Open append handle for the JSONL spill, or None before first use."""
         self.trace_rearrangement_count: int = 0
         """
         Rearrangements that fired while tracing. Must be 0 for a valid trace: a
@@ -791,14 +805,23 @@ class EplbState:
             rows = torch.stack(self.trace_buf).cpu().tolist()
         self.trace_buf.clear()
 
-        path = self.trace_dump_path + ".partial.jsonl"
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(path, "a") as f:
-            for row in rows:
-                f.write(json.dumps(row))
-                f.write("\n")
+        # Keep the handle open: with the default flush_every=1 this runs once
+        # per forward pass, and reopening costs ~0.18 ms (about 1% of a V2-Lite
+        # decode pass) versus ~0.01 ms for a write on an already-open handle.
+        if self._trace_spill_fh is None:
+            path = self.trace_dump_path + ".partial.jsonl"
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            # noqa: SIM115 -- the handle intentionally outlives this call and is
+            # closed in dump_trace(); a context manager would reopen per pass.
+            self._trace_spill_fh = open(path, "a")  # noqa: SIM115
+        for row in rows:
+            self._trace_spill_fh.write(json.dumps(row))
+            self._trace_spill_fh.write("\n")
+        # Flush to the OS so a SIGKILL cannot lose buffered lines. No fsync --
+        # that would cost far more than the capture it is protecting.
+        self._trace_spill_fh.flush()
         self.trace_flushed_passes += len(rows)
 
     def _read_trace_chunks(self) -> list:
@@ -839,6 +862,9 @@ class EplbState:
         # is what makes the result correct when earlier chunks were written by a
         # process that has since exited.
         self._flush_trace_chunk()
+        if self._trace_spill_fh is not None:
+            self._trace_spill_fh.close()
+            self._trace_spill_fh = None
         history = self._read_trace_chunks()
 
         if not history:
